@@ -36,7 +36,7 @@ complete. Every five minutes a sweep re-derives the real state:
 3. Anything finished gets deleted.
 
 The job ID in the instance name is the key everything reconciles on. The only
-state kept is which jobs have instances and which repository each belongs to —
+state kept is each job's repository, provisioning start time, and timeout —
 one SQLite row per in-flight job, in the file given by `-db`.
 
 That row does two jobs: it is the dedup (the insert is the lock, so a
@@ -166,7 +166,22 @@ A job that never gets a runner has its run cancelled, and its instance is
 deleted. Two paths lead there:
 
 - `brev create` or `generate-jitconfig` fails outright
-- the instance comes up but the job is still `queued` after 10 minutes
+- the instance comes up but the job is still `queued` after the provisioning budget
+
+Immediately before each job's launch, Briefly reads `brev search --json` and
+sets `brev create --timeout` to **twice `boot_time_seconds`** for the requested
+instance type. For example,
+`g5.xlarge` advertising 420 seconds gets an 840-second (14-minute) timeout.
+Missing, invalid, or unavailable estimates fall back to 10 minutes.
+
+For comma-separated fallback types, the CLI uses a single per-attempt timeout,
+so Briefly uses twice the slowest requested type's estimate (or the 10-minute
+fallback for a type without an estimate). The overall provisioning budget
+allows one attempt per requested type. Before launching, Briefly saves that
+budget and the provisioning start time in SQLite. Both reconciliation and
+stale-record cleanup use the saved values: restarting the service or changing
+Brev's estimates does not change an existing job's deadline. Waiting for a
+provisioning slot or the search result does not consume the boot budget.
 
 Cancelling is the only way to clear such a job. Its status belongs to the
 runner, so there is no API to fail it directly, and no runner will ever arrive
@@ -185,11 +200,16 @@ cross-compiling for linux/amd64 needs no C toolchain.
 
 ```sql
 CREATE TABLE instances (
-  job_id  INTEGER PRIMARY KEY,
-  repo    TEXT    NOT NULL,   -- "owner/name"
-  started INTEGER NOT NULL    -- unix seconds
+  job_id          INTEGER PRIMARY KEY,
+  repo            TEXT    NOT NULL,             -- "owner/name"
+  started         INTEGER NOT NULL,             -- unix seconds
+  timeout_seconds INTEGER NOT NULL DEFAULT 600  -- total provisioning budget
 );
 ```
+
+Existing databases are migrated automatically, preserving a 10-minute budget
+for old rows. Newly queued rows initially use that default; their start time
+and budget are updated after the per-launch search, before provisioning.
 
 **On fly.io this needs a volume.** Machine root filesystems are ephemeral, so
 without one the database is lost on every deploy and the restart protection
@@ -204,9 +224,9 @@ the same runner.
   jobs, not missing ones. The job sits visibly queued.
 - **A `brev create` that fails after the instance exists leaves the record in
   place** until the sweep finds and deletes the instance, or drops the record
-  after 20 minutes if nothing was ever created. Both are intentional: the two
-  cases are indistinguishable from here, and keeping the record is what lets
-  the sweep clean up an orphan.
+  after twice the provisioning budget if nothing was ever created. Both are
+  intentional: the two cases are indistinguishable from here, and keeping the
+  record is what lets the sweep clean up an orphan.
 - **Only `linux-x64` runners.** The startup script fetches the `linux-x64`
   actions-runner build unconditionally.
 - **Runner group is hardcoded** to `1` (Default), and the runner version to

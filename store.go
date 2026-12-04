@@ -25,6 +25,7 @@ type instance struct {
 	jobID   int64
 	repo    string // "owner/name"
 	started time.Time
+	budget  time.Duration // launch-time provisioning budget
 }
 
 func openStore(path string) (*store, error) {
@@ -41,17 +42,41 @@ func openStore(path string) (*store, error) {
 	// connection sidesteps SQLITE_BUSY entirely.
 	db.SetMaxOpenConns(1)
 
-	if _, err := db.Exec(`
-		CREATE TABLE IF NOT EXISTS instances (
-			job_id  INTEGER PRIMARY KEY,
-			repo    TEXT    NOT NULL,
-			started INTEGER NOT NULL
-		)`); err != nil {
+	if err := migrateStore(db); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("create schema: %w", err)
+		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
 
 	return &store{db: db}, nil
+}
+
+func migrateStore(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS instances (
+		job_id INTEGER PRIMARY KEY,
+		repo TEXT NOT NULL,
+		started INTEGER NOT NULL
+	)`); err != nil {
+		return err
+	}
+	var version int
+	if err := tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version == 0 {
+		// Preserve the old ten-minute budget for already-running instances.
+		if _, err := tx.Exec(`ALTER TABLE instances ADD COLUMN timeout_seconds INTEGER NOT NULL DEFAULT 600`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`PRAGMA user_version = 1`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *store) Close() error { return s.db.Close() }
@@ -78,14 +103,32 @@ func (s *store) add(ctx context.Context, jobID int64, repo string) (bool, error)
 	return n == 1, nil
 }
 
+// beginProvision snapshots the budget and its start time before any launch.
+func (s *store) beginProvision(ctx context.Context, jobID int64, budget time.Duration) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE instances SET started = ?, timeout_seconds = ? WHERE job_id = ?`,
+		time.Now().Unix(), int64(budget/time.Second), jobID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("job %d is no longer tracked", jobID)
+	}
+	return nil
+}
+
 func (s *store) get(ctx context.Context, jobID int64) (instance, bool, error) {
 	var (
-		repo    string
-		started int64
+		repo                    string
+		started, timeoutSeconds int64
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT repo, started FROM instances WHERE job_id = ?`, jobID,
-	).Scan(&repo, &started)
+		`SELECT repo, started, timeout_seconds FROM instances WHERE job_id = ?`, jobID,
+	).Scan(&repo, &started, &timeoutSeconds)
 
 	if errors.Is(err, sql.ErrNoRows) {
 		return instance{}, false, nil
@@ -94,11 +137,11 @@ func (s *store) get(ctx context.Context, jobID int64) (instance, bool, error) {
 		return instance{}, false, err
 	}
 
-	return instance{jobID: jobID, repo: repo, started: time.Unix(started, 0)}, true, nil
+	return instance{jobID: jobID, repo: repo, started: time.Unix(started, 0), budget: time.Duration(timeoutSeconds) * time.Second}, true, nil
 }
 
 func (s *store) list(ctx context.Context) ([]instance, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT job_id, repo, started FROM instances`)
+	rows, err := s.db.QueryContext(ctx, `SELECT job_id, repo, started, timeout_seconds FROM instances`)
 	if err != nil {
 		return nil, err
 	}
@@ -107,13 +150,14 @@ func (s *store) list(ctx context.Context) ([]instance, error) {
 	var out []instance
 	for rows.Next() {
 		var (
-			inst    instance
-			started int64
+			inst                    instance
+			started, timeoutSeconds int64
 		)
-		if err := rows.Scan(&inst.jobID, &inst.repo, &started); err != nil {
+		if err := rows.Scan(&inst.jobID, &inst.repo, &started, &timeoutSeconds); err != nil {
 			return nil, err
 		}
 		inst.started = time.Unix(started, 0)
+		inst.budget = time.Duration(timeoutSeconds) * time.Second
 		out = append(out, inst)
 	}
 	return out, rows.Err()

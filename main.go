@@ -32,14 +32,8 @@ const (
 	// its own and recover the job ID from the name.
 	brevPrefix = "brev-job-"
 
-	// provisionBudget is how long an instance gets to boot and register
-	// before we call the provisioning failed.
-	provisionBudget = 10 * time.Minute
-
-	// staleRowAge is how long a record survives with no matching instance.
-	// It has to exceed provisionBudget, because a record legitimately has no
-	// instance while brev create is still running.
-	staleRowAge = 2 * provisionBudget
+	// defaultBootTimeout is used when search has no usable boot-time estimate.
+	defaultBootTimeout = 10 * time.Minute
 
 	// sweepInterval is how often we reconcile against brev and GitHub.
 	sweepInterval = 5 * time.Minute
@@ -179,7 +173,7 @@ func (s *server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		// Ack before provisioning: brev create takes minutes and GitHub times
 		// out at 10s.
 		if added {
-			s.spawn(provisionBudget, func(ctx context.Context) { s.provision(ctx, jobEvent) })
+			s.spawn(func(ctx context.Context) { s.provision(ctx, jobEvent) })
 		}
 		w.WriteHeader(http.StatusAccepted)
 
@@ -192,7 +186,7 @@ func (s *server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 
 	case "completed":
-		s.spawn(provisionBudget, func(ctx context.Context) { s.deleteInstance(ctx, job.GetID()) })
+		s.spawn(func(ctx context.Context) { s.deleteInstance(ctx, job.GetID()) })
 		w.WriteHeader(http.StatusNoContent)
 
 	default:
@@ -206,14 +200,12 @@ func (s *server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 // spawn runs fn off the request goroutine, capped by the semaphore. The
 // request context is unusable here: it dies as soon as the response is
 // written, which is before the CLI call even starts.
-func (s *server) spawn(timeout time.Duration, fn func(ctx context.Context)) {
+// Each operation sets its own deadline after acquiring a slot.
+func (s *server) spawn(fn func(ctx context.Context)) {
 	go func() {
 		s.sem <- struct{}{}
 		defer func() { <-s.sem }()
-
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-		fn(ctx)
+		fn(context.Background())
 	}()
 }
 
@@ -236,7 +228,10 @@ func (s *server) provision(ctx context.Context, ev *github.WorkflowJobEvent) {
 		// it exists. Keeping the row lets the sweep find and delete the
 		// instance; pruneStaleRows drops the row if none ever appeared.
 		owner, repo, _ := strings.Cut(ev.GetRepo().GetFullName(), "/")
-		s.failJob(ctx, owner, repo, job, err)
+		// A provisioning deadline must not prevent reporting the failure.
+		failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		s.failJob(failureCtx, owner, repo, job, err)
 		return
 	}
 	log.Printf("job %d: instance %s up, waiting for it to register", id, instanceName(id))
@@ -251,6 +246,17 @@ func (s *server) startRunner(ctx context.Context, ev *github.WorkflowJobEvent) e
 		return fmt.Errorf("bad repository name %q", ev.GetRepo().GetFullName())
 	}
 	name := instanceName(job.GetID())
+
+	searchCtx, cancelSearch := context.WithTimeout(ctx, 30*time.Second)
+	bootTimeout := s.brevBootTimeout(searchCtx)
+	cancelSearch()
+	budget := bootTimeout * time.Duration(len(strings.Split(s.instanceType, ",")))
+	if err := s.store.beginProvision(ctx, job.GetID(), budget); err != nil {
+		return fmt.Errorf("record provisioning budget: %w", err)
+	}
+	log.Printf("job %d: brev create timeout: %s per type; provisioning budget: %s", job.GetID(), bootTimeout, budget)
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
 
 	// A JIT runner advertises the labels we give it and matches any job whose
 	// runs-on is a subset of them, so passing the job's own labels guarantees
@@ -280,7 +286,7 @@ func (s *server) startRunner(ctx context.Context, ev *github.WorkflowJobEvent) e
 		return err
 	}
 
-	return s.brevCreate(ctx, name, f.Name())
+	return s.brevCreate(ctx, name, f.Name(), bootTimeout)
 }
 
 // startupScript installs the runner and registers it with the JIT config. The
@@ -346,6 +352,8 @@ func (s *server) reportFailure(ctx context.Context, owner, repo string, job *git
 }
 
 func (s *server) deleteInstance(ctx context.Context, id int64) {
+	ctx, cancel := context.WithTimeout(ctx, defaultBootTimeout)
+	defer cancel()
 	name := instanceName(id)
 	if err := s.brevDelete(ctx, name); err != nil {
 		log.Printf("job %d: delete %s: %v", id, name, err)
@@ -424,13 +432,14 @@ func (s *server) reconcile(ctx context.Context, name string, id int64) {
 
 	case "queued":
 		// Either the runner has not registered yet, or it never will.
-		// started is persisted, so this deadline survives a restart.
-		if time.Since(inst.started) < provisionBudget {
+		// The launch-time budget and start time both survive a restart.
+		budget := inst.budget
+		if time.Since(inst.started) < budget {
 			return
 		}
-		log.Printf("sweep: job %d still queued after %s, giving up", id, provisionBudget)
+		log.Printf("sweep: job %d still queued after %s, giving up", id, budget)
 		s.failJob(ctx, owner, repo, job,
-			fmt.Errorf("no runner registered within %s", provisionBudget))
+			fmt.Errorf("no runner registered within %s", budget))
 		s.deleteInstance(ctx, id)
 
 	default:
@@ -451,6 +460,8 @@ func (s *server) pruneStaleRows(ctx context.Context, live map[int64]bool) {
 	}
 
 	for _, inst := range rows {
+		// Allow create to finish all fallback attempts before dropping its record.
+		staleRowAge := 2 * inst.budget
 		if live[inst.jobID] || time.Since(inst.started) < staleRowAge {
 			continue
 		}
@@ -484,10 +495,49 @@ func (s *server) brevInstances(ctx context.Context) ([]string, error) {
 	return names, nil
 }
 
-func (s *server) brevCreate(ctx context.Context, name, scriptPath string) error {
+// brevBootTimeout uses twice the slowest requested type's boot estimate.
+// The CLI accepts only one timeout, shared by all fallback attempts.
+func (s *server) brevBootTimeout(ctx context.Context) time.Duration {
+	out, err := exec.CommandContext(ctx, s.brev, "search", "--json").Output()
+	if err != nil {
+		log.Printf("brev search: %v; using %s boot timeout", err, defaultBootTimeout)
+		return defaultBootTimeout
+	}
+	var types []struct {
+		Type            string `json:"type"`
+		BootTimeSeconds int64  `json:"boot_time_seconds"`
+	}
+	if err := json.Unmarshal(out, &types); err != nil {
+		log.Printf("decode brev search: %v; using %s boot timeout", err, defaultBootTimeout)
+		return defaultBootTimeout
+	}
+
+	requestedTypes := strings.Split(s.instanceType, ",")
+	// Both the fallback budget and twice that budget must fit in a duration.
+	maxBootSeconds := int64((1<<63 - 1) / time.Second / 4 / time.Duration(len(requestedTypes)))
+	var timeout time.Duration
+	for _, requested := range requestedTypes {
+		var estimate time.Duration
+		for _, candidate := range types {
+			if candidate.Type == strings.TrimSpace(requested) && candidate.BootTimeSeconds > 0 &&
+				candidate.BootTimeSeconds <= maxBootSeconds {
+				estimate = max(estimate, 2*time.Duration(candidate.BootTimeSeconds)*time.Second)
+			}
+		}
+		if estimate == 0 {
+			log.Printf("brev search: no boot estimate for %q; using %s", requested, defaultBootTimeout)
+			estimate = defaultBootTimeout
+		}
+		timeout = max(timeout, estimate)
+	}
+	return timeout
+}
+
+func (s *server) brevCreate(ctx context.Context, name, scriptPath string, bootTimeout time.Duration) error {
 	cmd := exec.CommandContext(ctx, s.brev, "create", name,
 		"--startup-script", "@"+scriptPath,
 		"--type", s.instanceType,
+		"--timeout", strconv.FormatInt(int64(bootTimeout/time.Second), 10),
 		"--jupyter=false",
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
