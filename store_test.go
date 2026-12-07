@@ -55,7 +55,7 @@ func TestSurvivesReopen(t *testing.T) {
 	if _, err := st.add(ctx, 7, "acme/widgets"); err != nil {
 		t.Fatalf("add: %v", err)
 	}
-	if err := st.beginProvision(ctx, 7, 28*time.Minute); err != nil {
+	if err := st.beginProvision(ctx, 7, 28*time.Minute, time.Now().Add(defaultMaxLifetime)); err != nil {
 		t.Fatalf("beginProvision: %v", err)
 	}
 	original, _, err := st.get(ctx, 7)
@@ -154,35 +154,45 @@ func TestDeleteAndList(t *testing.T) {
 	}
 }
 
-func TestMigrateLegacyStore(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "legacy.db")
+func TestRejectsOldSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`CREATE TABLE instances (
-		job_id INTEGER PRIMARY KEY, repo TEXT NOT NULL, started INTEGER NOT NULL
-	); INSERT INTO instances VALUES (42, 'acme/widgets', 1234567890)`); err != nil {
-		db.Close()
+	if _, err := db.Exec(`CREATE TABLE instances(job_id INTEGER PRIMARY KEY, repo TEXT NOT NULL, started INTEGER NOT NULL); INSERT INTO instances VALUES(42,'acme/widgets',123)`); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Close(); err != nil {
+	db.Close()
+	st, err := openStore(path)
+	if err == nil {
+		st.Close()
+		t.Fatal("accepted an old database")
+	}
+	db, err = sql.Open("sqlite", path)
+	if err != nil {
 		t.Fatal(err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM instances`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("old data was changed: n=%d err=%v", n, err)
+	}
+}
+
+// Seed a launch row, including already-launched jobs without a minted runner ID.
+func (s *store) add(ctx context.Context, jobID int64, repo string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO instances (job_id, repo, started, expires_at_ms) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(job_id) DO NOTHING`,
+		jobID, repo, time.Now().Unix(), time.Now().Add(defaultMaxLifetime).UnixMilli())
+	if err != nil {
+		return false, err
 	}
 
-	// Reopening must not try to add the column a second time.
-	for range 2 {
-		st, err := openStore(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		inst, known, err := st.get(context.Background(), 42)
-		st.Close()
-		if err != nil || !known {
-			t.Fatalf("legacy row: known=%v err=%v", known, err)
-		}
-		if inst.repo != "acme/widgets" || inst.started.Unix() != 1234567890 || inst.budget != 10*time.Minute {
-			t.Errorf("migration changed legacy job: %+v", inst)
-		}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
 	}
+	return n == 1, nil
 }

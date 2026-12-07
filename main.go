@@ -3,22 +3,26 @@
 //
 // Webhooks are the fast path, not the truth: deliveries get missed and the
 // process can restart mid-provision, so a periodic sweep re-derives the real
-// state from brev and GitHub. The instance name carries the job ID, which is
-// the key that reconciliation runs on.
+// state from Brev and GitHub. An instance name identifies a launch request;
+// GitHub determines which job actually runs there.
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/go-github/v69/github"
@@ -35,12 +39,10 @@ const (
 	// defaultBootTimeout is used when search has no usable boot-time estimate.
 	defaultBootTimeout = 10 * time.Minute
 
+	defaultMaxLifetime = 24 * time.Hour
+
 	// sweepInterval is how often we reconcile against brev and GitHub.
 	sweepInterval = 5 * time.Minute
-
-	// maxInFlight caps concurrent brev CLI calls, so a burst of queued jobs
-	// does not stampede the API.
-	maxInFlight = 4
 
 	// runnerVersion is the actions/runner release the startup script fetches.
 	runnerVersion = "2.338.2"
@@ -56,8 +58,9 @@ type server struct {
 	instanceType string
 	label        string
 	store        *store
+	maxLifetime  time.Duration
 
-	sem chan struct{}
+	active sync.Map // launch IDs currently inside a worker (at most four)
 }
 
 func main() {
@@ -65,10 +68,16 @@ func main() {
 	secret := flag.String("secret", os.Getenv("GITHUB_WEBHOOK_SECRET"), "webhook secret")
 	token := flag.String("token", os.Getenv("GITHUB_TOKEN"), "GitHub API token")
 	instanceType := flag.String("type", "g5.xlarge", "brev instance type(s), comma separated for fallback")
+	maxLifetime := flag.Duration("max-lifetime", defaultMaxLifetime, "maximum VM lifetime from launch (e.g. 12h)")
 	label := flag.String("label", "brev", "only jobs with this label get a runner")
-	// Keep the legacy filename so the rename does not orphan existing job records.
+
+	// Keep the default path stable across restarts.
 	dbPath := flag.String("db", "brev-scaleset.db", "path to the SQLite state file")
 	flag.Parse()
+
+	if *maxLifetime < time.Second {
+		log.Fatal("-max-lifetime must be at least 1s")
+	}
 
 	if *secret == "" {
 		log.Fatal("missing webhook secret (use -secret or GITHUB_WEBHOOK_SECRET)")
@@ -106,16 +115,42 @@ func main() {
 		instanceType: *instanceType,
 		label:        *label,
 		store:        st,
-		sem:          make(chan struct{}, maxInFlight),
+		maxLifetime:  *maxLifetime,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/webhook", s.handleWebhook)
 
-	go s.sweepLoop(context.Background())
+	// Stop accepting work and let in-flight requests drain on SIGINT/SIGTERM.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var workers sync.WaitGroup
+	workers.Go(func() { s.sweepLoop(ctx) })
+	workers.Go(func() { s.cleanupLoop(ctx) })
+	for range defaultWorkerCount {
+		workers.Go(func() { s.worker(ctx) })
+	}
+
+	httpServer := &http.Server{Addr: *addr, Handler: mux}
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			log.Printf("shutdown: %v", err)
+		}
+	}()
 
 	log.Printf("listening on %s", *addr)
-	log.Fatal(http.ListenAndServe(*addr, mux))
+	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("listen: %v", err)
+	}
+	stop()
+	<-shutdownDone
+	workers.Wait()
 }
 
 func (s *server) handleWebhook(w http.ResponseWriter, r *http.Request) {
@@ -147,6 +182,12 @@ func (s *server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job := jobEvent.GetWorkflowJob()
+	repo := jobEvent.GetRepo().GetFullName()
+	owner, repository, validRepo := strings.Cut(repo, "/")
+	if job.GetID() <= 0 || !validRepo || owner == "" || repository == "" || strings.Contains(repository, "/") {
+		http.Error(w, "missing job or repository", http.StatusBadRequest)
+		return
+	}
 
 	switch jobEvent.GetAction() {
 	case "queued":
@@ -160,33 +201,52 @@ func (s *server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Recording the job is also the dedup, so a redelivered event is a
-		// no-op rather than a second instance. Only ack once it is recorded:
-		// a 500 here makes GitHub redeliver, which is what we want if the
-		// write failed.
-		added, err := s.store.add(r.Context(), job.GetID(), jobEvent.GetRepo().GetFullName())
-		if err != nil {
+		// no-op rather than a second instance. The row is durable, so a
+		// restart before a worker claims it does not lose the job. Only ack
+		// once it is recorded, so a failed write is visible to the sender.
+		if _, err := s.store.enqueue(r.Context(), pending{
+			jobID:  job.GetID(),
+			repo:   repo,
+			labels: job.Labels,
+		}); err != nil {
 			log.Printf("job %d: %v", job.GetID(), err)
 			http.Error(w, "could not record job", http.StatusInternalServerError)
 			return
 		}
 
 		// Ack before provisioning: brev create takes minutes and GitHub times
-		// out at 10s.
-		if added {
-			s.spawn(func(ctx context.Context) { s.provision(ctx, jobEvent) })
-		}
+		// out at 10s. A fixed worker picks the job up from the durable queue.
 		w.WriteHeader(http.StatusAccepted)
 
-	case "in_progress":
-		// A runner picked the job up, so provisioning worked. The pending and
-		// tracked entries deliberately stay put: they cover the job's whole
-		// lifetime, so a redelivered queued event still cannot start a second
-		// instance while this one is running.
-		log.Printf("job %d: running", job.GetID())
-		w.WriteHeader(http.StatusNoContent)
+	case "in_progress", "completed":
+		// Both actions supersede outstanding demand. Runner assignment is
+		// independent: this job may be using another request's instance.
+		eligible := slices.Contains(job.Labels, s.label)
+		if !eligible {
+			tracked, err := s.store.tracked(r.Context(), job.GetID())
+			if err != nil {
+				log.Printf("job %d: %v", job.GetID(), err)
+				http.Error(w, "could not check job", http.StatusInternalServerError)
+				return
+			}
+			eligible = tracked
+		}
+		if eligible {
+			if err := s.store.markTerminal(r.Context(), job.GetID()); err != nil {
+				log.Printf("job %d: mark terminal: %v", job.GetID(), err)
+				http.Error(w, "could not record completion", http.StatusInternalServerError)
+				return
+			}
+		}
 
-	case "completed":
-		s.spawn(func(ctx context.Context) { s.deleteInstance(ctx, job.GetID()) })
+		// Record the assignment for every completed delivery, even one whose
+		// labels are not ours, so the cleanup path can decide safely. It is a
+		// no-op for jobs we never managed.
+		if err := s.recordAssignment(r.Context(), jobEvent); err != nil {
+			log.Printf("job %d: record assignment: %v", job.GetID(), err)
+			http.Error(w, "could not record assignment", http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 
 	default:
@@ -197,18 +257,6 @@ func (s *server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// spawn runs fn off the request goroutine, capped by the semaphore. The
-// request context is unusable here: it dies as soon as the response is
-// written, which is before the CLI call even starts.
-// Each operation sets its own deadline after acquiring a slot.
-func (s *server) spawn(fn func(ctx context.Context)) {
-	go func() {
-		s.sem <- struct{}{}
-		defer func() { <-s.sem }()
-		fn(context.Background())
-	}()
-}
-
 // forgetJob drops our record of a job once its instance is gone.
 func (s *server) forgetJob(ctx context.Context, id int64) {
 	if err := s.store.delete(ctx, id); err != nil {
@@ -216,46 +264,79 @@ func (s *server) forgetJob(ctx context.Context, id int64) {
 	}
 }
 
-func (s *server) provision(ctx context.Context, ev *github.WorkflowJobEvent) {
-	job := ev.GetWorkflowJob()
-	id := job.GetID()
+func (s *server) provision(ctx context.Context, p pending) {
+	id := p.jobID
 
-	if err := s.startRunner(ctx, ev); err != nil {
-		log.Printf("job %d: provisioning failed: %v", id, err)
-		// The record is deliberately kept. brev create can fail after the
-		// instance exists -- its --timeout expiring while the instance is
-		// still booting -- and we cannot tell that apart from failing before
-		// it exists. Keeping the row lets the sweep find and delete the
-		// instance; pruneStaleRows drops the row if none ever appeared.
-		owner, repo, _ := strings.Cut(ev.GetRepo().GetFullName(), "/")
-		// A provisioning deadline must not prevent reporting the failure.
-		failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-		defer cancel()
-		s.failJob(failureCtx, owner, repo, job, err)
+	s.active.Store(id, true)
+	defer s.active.Delete(id)
+	if done, err := s.store.isTerminal(ctx, id); err != nil || done {
+		if err != nil {
+			log.Printf("job %d: %v", id, err)
+		}
 		return
 	}
-	log.Printf("job %d: instance %s up, waiting for it to register", id, instanceName(id))
+	if err := s.startRunner(ctx, p); err != nil {
+		log.Printf("job %d: provisioning: %v", id, err)
+		// Process shutdown and revoked local demand are not launch failures.
+		if ctx.Err() != nil || errors.Is(err, errNoDemand) {
+			return
+		}
+		// Pre-launch store errors leave a retryable queue entry.
+		if _, launched, storeErr := s.store.get(ctx, id); storeErr != nil || !launched {
+			return
+		}
+		owner, repo, _ := strings.Cut(p.repo, "/")
+		failureCtx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		done, checkErr := s.store.isTerminal(failureCtx, id)
+		if checkErr != nil || done {
+			return
+		}
+		// Another runner may have picked the job up while create was blocked.
+		current, _, checkErr := s.gh.Actions.GetWorkflowJobByID(failureCtx, owner, repo, id)
+		if checkErr != nil {
+			log.Printf("job %d: verify demand: %v", id, checkErr)
+			return
+		}
+		if current.GetID() == id && current.GetStatus() == "queued" {
+			s.failJob(failureCtx, owner, repo, current, err)
+		}
+		return
+	}
+	log.Printf("job %d: provisioning finished", id)
+}
+
+func (s *server) launching(id int64) bool {
+	_, ok := s.active.Load(id)
+	return ok
 }
 
 // startRunner gets a one-shot credential from GitHub and hands it to a fresh
 // instance, which registers itself and runs exactly one job.
-func (s *server) startRunner(ctx context.Context, ev *github.WorkflowJobEvent) error {
-	job := ev.GetWorkflowJob()
-	owner, repo, ok := strings.Cut(ev.GetRepo().GetFullName(), "/")
+func (s *server) startRunner(ctx context.Context, p pending) error {
+	owner, repo, ok := strings.Cut(p.repo, "/")
 	if !ok {
-		return fmt.Errorf("bad repository name %q", ev.GetRepo().GetFullName())
+		return fmt.Errorf("bad repository name %q", p.repo)
 	}
-	name := instanceName(job.GetID())
+	name := instanceName(p.jobID)
 
 	searchCtx, cancelSearch := context.WithTimeout(ctx, 30*time.Second)
 	bootTimeout := s.brevBootTimeout(searchCtx)
 	cancelSearch()
 	budget := bootTimeout * time.Duration(len(strings.Split(s.instanceType, ",")))
-	if err := s.store.beginProvision(ctx, job.GetID(), budget); err != nil {
+	// Persist the lifetime before any external launch side effect. Waiting in
+	// the queue or looking up boot estimates does not use it up.
+	started := time.Now()
+	lifetime := s.maxLifetime
+	if lifetime == 0 {
+		lifetime = defaultMaxLifetime
+	}
+	expires := started.Add(lifetime)
+	if err := s.store.beginProvision(ctx, p.jobID, budget, expires); err != nil {
 		return fmt.Errorf("record provisioning budget: %w", err)
 	}
-	log.Printf("job %d: brev create timeout: %s per type; provisioning budget: %s", job.GetID(), bootTimeout, budget)
-	ctx, cancel := context.WithTimeout(ctx, budget)
+	log.Printf("job %d: brev create timeout: %s per type; provisioning budget: %s", p.jobID, bootTimeout, budget)
+	ctx, cancel := context.WithDeadline(ctx, started.Add(min(budget, lifetime)))
 	defer cancel()
 
 	// A JIT runner advertises the labels we give it and matches any job whose
@@ -264,7 +345,7 @@ func (s *server) startRunner(ctx context.Context, ev *github.WorkflowJobEvent) e
 	jit, _, err := s.gh.Actions.GenerateRepoJITConfig(ctx, owner, repo, &github.GenerateJITConfigRequest{
 		Name:          name,
 		RunnerGroupID: defaultRunnerGroup,
-		Labels:        job.Labels,
+		Labels:        p.labels,
 	})
 	if err != nil {
 		return fmt.Errorf("generate jit config: %w", err)
@@ -286,6 +367,28 @@ func (s *server) startRunner(ctx context.Context, ev *github.WorkflowJobEvent) e
 		return err
 	}
 
+	// Commit the exact JIT identity at the handoff. If completion won while
+	// GitHub minted the config, it is still safe to revoke: no VM has seen it.
+	runner := jit.GetRunner()
+	if jit.GetEncodedJITConfig() == "" || runner.GetID() <= 0 || runner.GetName() != name {
+		return fmt.Errorf("GitHub returned no matching runner identity for %s", name)
+	}
+	res, err := s.store.db.ExecContext(ctx, `UPDATE instances SET runner_id=?
+        WHERE job_id=? AND NOT EXISTS (SELECT 1 FROM terminal WHERE job_id=?)`,
+		runner.GetID(), p.jobID, p.jobID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := s.gh.Actions.RemoveRunner(ctx, owner, repo, runner.GetID()); err != nil {
+			log.Printf("revoke unused runner %d: %v", runner.GetID(), err)
+		}
+		return errNoDemand
+	}
 	return s.brevCreate(ctx, name, f.Name(), bootTimeout)
 }
 
@@ -363,116 +466,9 @@ func (s *server) deleteInstance(ctx context.Context, id int64) {
 	s.forgetJob(ctx, id)
 }
 
-func (s *server) sweepLoop(ctx context.Context) {
-	ticker := time.NewTicker(sweepInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			s.sweep(ctx)
-		}
-	}
-}
-
-// sweep is the correctness path. It deletes instances whose job is over and
-// reports provisioning that never produced a runner.
-func (s *server) sweep(ctx context.Context) {
-	names, err := s.brevInstances(ctx)
-	if err != nil {
-		log.Printf("sweep: %v", err)
-		return
-	}
-
-	live := make(map[int64]bool, len(names))
-	for _, name := range names {
-		id, ok := jobIDFromName(name)
-		if !ok {
-			continue
-		}
-		live[id] = true
-		s.reconcile(ctx, name, id)
-	}
-
-	s.pruneStaleRows(ctx, live)
-}
-
-// reconcile deletes the instance behind name if its job is over.
-func (s *server) reconcile(ctx context.Context, name string, id int64) {
-	inst, known, err := s.store.get(ctx, id)
-	if err != nil {
-		log.Printf("sweep: job %d: %v", id, err)
-		return
-	}
-	if !known {
-		// Created before this database existed, or by hand. Without the repo
-		// we cannot ask GitHub about the job, and guessing risks deleting a
-		// live one, so make noise instead.
-		log.Printf("sweep: %s has no stored repo, leaving it alone", name)
-		return
-	}
-
-	owner, repo, ok := strings.Cut(inst.repo, "/")
-	if !ok {
-		log.Printf("sweep: job %d: bad repo %q", id, inst.repo)
-		return
-	}
-
-	job, _, err := s.gh.Actions.GetWorkflowJobByID(ctx, owner, repo, id)
-	if err != nil {
-		log.Printf("sweep: job %d: %v", id, err)
-		return
-	}
-
-	switch job.GetStatus() {
-	case "in_progress":
-		// Working, nothing to do.
-
-	case "queued":
-		// Either the runner has not registered yet, or it never will.
-		// The launch-time budget and start time both survive a restart.
-		budget := inst.budget
-		if time.Since(inst.started) < budget {
-			return
-		}
-		log.Printf("sweep: job %d still queued after %s, giving up", id, budget)
-		s.failJob(ctx, owner, repo, job,
-			fmt.Errorf("no runner registered within %s", budget))
-		s.deleteInstance(ctx, id)
-
-	default:
-		log.Printf("sweep: job %d is %s, deleting %s", id, job.GetStatus(), name)
-		s.deleteInstance(ctx, id)
-	}
-}
-
-// pruneStaleRows drops records whose instance never appeared. brev create can
-// fail before the instance exists or after, and the two are indistinguishable
-// from here, so provisioning keeps the row and this is what eventually cleans
-// up the case where nothing was created.
-func (s *server) pruneStaleRows(ctx context.Context, live map[int64]bool) {
-	rows, err := s.store.list(ctx)
-	if err != nil {
-		log.Printf("sweep: %v", err)
-		return
-	}
-
-	for _, inst := range rows {
-		// Allow create to finish all fallback attempts before dropping its record.
-		staleRowAge := 2 * inst.budget
-		if live[inst.jobID] || time.Since(inst.started) < staleRowAge {
-			continue
-		}
-		log.Printf("sweep: job %d has had no instance for %s, dropping the record", inst.jobID, staleRowAge)
-		s.forgetJob(ctx, inst.jobID)
-	}
-}
-
 // brevInstances lists our instances using structured output, not the CLI table.
 func (s *server) brevInstances(ctx context.Context) ([]string, error) {
-	out, err := exec.CommandContext(ctx, s.brev, "ls", "--json").Output()
+	out, err := s.brevCommand(ctx, "ls", "--json").Output()
 	if err != nil {
 		return nil, fmt.Errorf("brev ls: %w", err)
 	}
@@ -486,6 +482,9 @@ func (s *server) brevInstances(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("decode brev ls: %w", err)
 	}
 
+	if result.Workspaces == nil {
+		return nil, fmt.Errorf("brev ls: missing workspace inventory")
+	}
 	var names []string
 	for _, workspace := range result.Workspaces {
 		if strings.HasPrefix(workspace.Name, brevPrefix) {
@@ -498,7 +497,7 @@ func (s *server) brevInstances(ctx context.Context) ([]string, error) {
 // brevBootTimeout uses twice the slowest requested type's boot estimate.
 // The CLI accepts only one timeout, shared by all fallback attempts.
 func (s *server) brevBootTimeout(ctx context.Context) time.Duration {
-	out, err := exec.CommandContext(ctx, s.brev, "search", "--json").Output()
+	out, err := s.brevCommand(ctx, "search", "--json").Output()
 	if err != nil {
 		log.Printf("brev search: %v; using %s boot timeout", err, defaultBootTimeout)
 		return defaultBootTimeout
@@ -533,8 +532,14 @@ func (s *server) brevBootTimeout(ctx context.Context) time.Duration {
 	return timeout
 }
 
+func (s *server) brevCommand(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, s.brev, args...)
+	cmd.WaitDelay = 5 * time.Second
+	return cmd
+}
+
 func (s *server) brevCreate(ctx context.Context, name, scriptPath string, bootTimeout time.Duration) error {
-	cmd := exec.CommandContext(ctx, s.brev, "create", name,
+	cmd := s.brevCommand(ctx, "create", name,
 		"--startup-script", "@"+scriptPath,
 		"--type", s.instanceType,
 		"--timeout", strconv.FormatInt(int64(bootTimeout/time.Second), 10),
@@ -547,7 +552,7 @@ func (s *server) brevCreate(ctx context.Context, name, scriptPath string, bootTi
 }
 
 func (s *server) brevDelete(ctx context.Context, name string) error {
-	if out, err := exec.CommandContext(ctx, s.brev, "delete", name).CombinedOutput(); err != nil {
+	if out, err := s.brevCommand(ctx, "delete", name).CombinedOutput(); err != nil {
 		return fmt.Errorf("brev delete: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -559,5 +564,5 @@ func instanceName(jobID int64) string {
 
 func jobIDFromName(name string) (int64, bool) {
 	id, err := strconv.ParseInt(strings.TrimPrefix(name, brevPrefix), 10, 64)
-	return id, err == nil
+	return id, err == nil && id > 0 && name == instanceName(id)
 }

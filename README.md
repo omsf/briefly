@@ -9,15 +9,15 @@ job, and tears it down when the job finishes.
 
 It listens for GitHub `workflow_job` webhooks. When a job is queued on a runner
 label it owns, it mints a one-shot JIT runner config, boots a Brev instance with
-that config baked into its startup script, and deletes the instance once the job
-completes.
+that config baked into its startup script, and deletes the instance once the
+job **actually assigned to that runner** completes.
 
 ```
 workflow_job: queued ──> generate-jitconfig ──> brev create brev-job-<id>
                                                         │
                                           runner registers, job runs
                                                         │
-workflow_job: completed ───────────────────────> brev delete brev-job-<id>
+workflow_job: completed ──> runner_name ──> brev delete <assigned runner>
 ```
 
 One instance per job. Jobs pay the full boot time, which is minutes — this is
@@ -26,44 +26,23 @@ volumes; do not store anything there that needs to survive the job.
 
 ## How it works
 
-Webhooks are the fast path, not the truth. Deliveries get missed and the process
-can restart mid-provision, so nothing learned from a webhook is assumed
-complete. Every five minutes a sweep re-derives the real state:
+The job ID in `brev-job-<id>` identifies the **request for capacity**, not the
+job that GitHub will assign. For example, two queued jobs A and B with the same
+labels can run on each other's instances. Completing A must clean up A's
+assigned runner, not necessarily `brev-job-A`.
 
-1. `brev ls` lists instances; those named `brev-job-*` are ours.
-2. The job ID in the name identifies the job, so the sweep asks GitHub whether
-   that job is still queued or running.
-3. Anything finished gets deleted.
+| Webhook | Behavior |
+|---|---|
+| `queued` | For matching labels, durably queue provisioning before returning `202`. Duplicate deliveries do not create more work. |
+| `in_progress` | Record the assignment when the job runs on a managed runner; return `204`. |
+| `completed` | Record completion before returning `204`. Schedule cleanup of the actual managed runner, if any. |
+| `waiting` | Ignore (`204`); the job is not ready for a runner. |
 
-The job ID in the instance name is the key everything reconciles on. The only
-state kept is each job's repository, provisioning start time, and timeout —
-one SQLite row per in-flight job, in the file given by `-db`.
-
-That row does two jobs: it is the dedup (the insert is the lock, so a
-redelivered `queued` event loses the race rather than starting a second
-instance), and it gives the sweep the repository it needs to ask GitHub about an
-instance it finds in brev. Both survive a restart, which matters because
-deploying somewhere that reschedules the process would otherwise orphan a
-running instance.
-
-### Webhook actions
-
-`workflow_job` has exactly four actions, and only one of them does work:
-
-| `action` | meaning | behavior |
-|---|---|---|
-| `queued` | the job can be taken right now | provision, `202` |
-| `in_progress` | a runner picked it up | log only, `204` |
-| `completed` | the job is over | delete the instance, `204` |
-| `waiting` | protection rules are holding it | ignore, `204` |
-
-`waiting` means the job is blocked on required reviewers or a wait timer, so a
-runner would not help. `in_progress` and `completed` are the only signals that
-provisioning worked — there is no API to set a job's status, because that
-belongs to the runner.
-
-The handler always acks before doing work: `brev create` takes minutes and
-GitHub times out at 10 seconds.
+Four workers take provisioning requests from SQLite. Waiting requests survive
+a restart and do not consume a boot budget. Cleanup runs independently, so a
+backlog of slow creates does not hold up deletion. Every five minutes a sweep
+checks Brev inventory against stored launches and GitHub state to repair missed
+notifications. A failed inventory is not evidence that a workspace is gone.
 
 ## Requirements
 
@@ -72,7 +51,8 @@ GitHub times out at 10 seconds.
   Every `brev` invocation inherits it, so no `brev login` is needed. Without
   one, the CLI's stored login is used and a warning is logged at startup.
 - A GitHub token with, at minimum:
-  - **Actions: write** — to generate JIT runner configs and cancel runs
+  - **Administration: write** (repository) — to generate JIT configs and inspect runners
+  - **Actions: write** — to read workflow jobs and cancel runs
   - **Checks: write** — to report provisioning failures
 - A URL GitHub can reach, to deliver webhooks to
 
@@ -94,12 +74,13 @@ pixi run go run . \
 | `-token` | `$GITHUB_TOKEN` | GitHub API token |
 | `-label` | `brev` | only jobs with this runner label get an instance |
 | `-type` | `g5.xlarge` | Brev instance type(s), comma separated for fallback |
+| `-max-lifetime` | `24h` | delete each VM after this long, even if its job is still running (e.g. `12h`; minimum `1s`) |
 | `-db` | `brev-scaleset.db` | SQLite state file |
 
 The webhook endpoint is `POST /webhook`.
 
-The default database filename remains `brev-scaleset.db` so existing installations
-keep their job records after the rename. Use `-db` to choose a different path.
+Use `-db` to choose a different path. Keep that path and its contents across
+restarts.
 
 ## Setup
 
@@ -126,8 +107,8 @@ jobs:
       - run: make test
 ```
 
-The runner is created with the job's own labels, so it always matches the job it
-was created for.
+The runner advertises the job's labels. Any eligible job in the repository can
+claim it; GitHub does not reserve the runner for its namesake.
 
 ## Docker
 
@@ -162,11 +143,11 @@ writable layer and is lost on every deploy, which is exactly the restart case th
 
 ## Failure handling
 
-A job that never gets a runner has its run cancelled, and its instance is
-deleted. Two paths lead there:
-
-- `brev create` or `generate-jitconfig` fails outright
-- the instance comes up but the job is still `queued` after the provisioning budget
+Briefly requests cancellation only for demand GitHub still reports as queued.
+It checks after a failed launch, when a known non-busy runner misses its boot
+budget, or when an old launch never appeared in a complete Brev inventory.
+Cancelling demand and deleting a runner are **separate decisions**: failure of
+the original job is not evidence that its namesake VM can be deleted.
 
 Immediately before each job's launch, Briefly reads `brev search --json` and
 sets `brev create --timeout` to **twice `boot_time_seconds`** for the requested
@@ -192,24 +173,27 @@ records why.
 with one stuck job is not going to finish on its own. If your workflows put
 unrelated jobs in the same run, this is the behaviour to reconsider.
 
+## Maximum VM lifetime
+
+Briefly saves a deletion deadline before each launch. The clock starts after
+queueing and boot-estimate lookup; changing `-max-lifetime` only affects new
+launches. Normal completion can delete a VM sooner. At the deadline the cleanup
+worker deletes it even if GitHub is unreachable or a job is still running.
+
+Brev does not enforce this deadline. Briefly retries failed deletions and checks
+for overdue VMs immediately at startup. Actual deletion can be delayed by cleanup
+backlog, outages, or time spent with Briefly offline; the VM can still bill until
+Brev deletes it.
+
 ## Persistence
 
-The state file is one small SQLite table, written with
-[`modernc.org/sqlite`](https://github.com/modernc-org/sqlite) — pure Go, so
-cross-compiling for linux/amd64 needs no C toolchain.
-
-```sql
-CREATE TABLE instances (
-  job_id          INTEGER PRIMARY KEY,
-  repo            TEXT    NOT NULL,             -- "owner/name"
-  started         INTEGER NOT NULL,             -- unix seconds
-  timeout_seconds INTEGER NOT NULL DEFAULT 600  -- total provisioning budget
-);
-```
-
-Existing databases are migrated automatically, preserving a 10-minute budget
-for old rows. Newly queued rows initially use that default; their start time
-and budget are updated after the per-launch search, before provisioning.
+The SQLite file holds pending demand separately from launched instances. It
+also records actual runner assignments so redeliveries and restarts do not
+reverse a completion. Keep the database on persistent storage and run a single
+service process against it. One integer job ID is retained per closed request
+to suppress redeliveries. A database with the pre-release schema is rejected
+at startup, never silently rewritten. Account for any old workspaces before
+starting with a new database.
 
 **On fly.io this needs a volume.** Machine root filesystems are ephemeral, so
 without one the database is lost on every deploy and the restart protection
@@ -227,6 +211,14 @@ the same runner.
   after twice the provisioning budget if nothing was ever created. Both are
   intentional: the two cases are indistinguishable from here, and keeping the
   record is what lets the sweep clean up an orphan.
+- **Ambiguous runners are left alone.** A registered idle/offline runner may
+  still pick up another job. Without evidence of an actual job completing or a
+  known JIT registration disappearing, Briefly leaves the VM running until
+  its maximum lifetime expires.
+- **Launch is not transactional across services.** After a restart, waiting
+  requests resume; a launch already handed off to GitHub/Brev is reconciled,
+  not blindly repeated. A run-status check and GitHub's cancellation request
+  are also separate operations, not an atomic guarantee.
 - **Only `linux-x64` runners.** The startup script fetches the `linux-x64`
   actions-runner build unconditionally.
 - **Runner group is hardcoded** to `1` (Default), and the runner version to
@@ -239,4 +231,5 @@ the same runner.
 pixi run go build ./...
 pixi run go vet ./...
 pixi run test        # pixi task: go test ./...
+pixi run go test -race ./...
 ```

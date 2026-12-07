@@ -93,6 +93,8 @@ func TestReconcileBootTimeout(t *testing.T) {
 			var cancelled bool
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
+				case "/repos/acme/widgets/actions/runners":
+					fmt.Fprint(w, `{"total_count":1,"runners":[{"id":101,"name":"brev-job-42","busy":false}]}`)
 				case "/repos/acme/widgets/actions/jobs/42":
 					fmt.Fprint(w, `{"id":42,"run_id":7,"status":"queued"}`)
 				case "/repos/acme/widgets/actions/runs/7/cancel":
@@ -115,10 +117,10 @@ func TestReconcileBootTimeout(t *testing.T) {
 			if _, err := st.add(ctx, 42, "acme/widgets"); err != nil {
 				t.Fatal(err)
 			}
-			if err := st.beginProvision(ctx, 42, 14*time.Minute); err != nil {
+			if err := st.beginProvision(ctx, 42, 14*time.Minute, time.Now().Add(defaultMaxLifetime)); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := st.db.Exec(`UPDATE instances SET started = ? WHERE job_id = 42`, time.Now().Add(-age).Unix()); err != nil {
+			if _, err := st.db.Exec(`UPDATE instances SET started = ?, runner_id=101 WHERE job_id = 42`, time.Now().Add(-age).Unix()); err != nil {
 				t.Fatal(err)
 			}
 			brev, argsPath := timeoutTestBrev(t, "", 0)
@@ -133,16 +135,11 @@ func TestReconcileBootTimeout(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tracked == wantExpired {
-				t.Errorf("tracked = %v, want %v", tracked, !wantExpired)
+			if !tracked {
+				t.Fatal("idle registration disappeared from state")
 			}
-			args, err := os.ReadFile(argsPath)
-			if wantExpired {
-				if err != nil || string(args) != "delete\nbrev-job-42\n" {
-					t.Errorf("delete arguments = %q, err = %v", args, err)
-				}
-			} else if !os.IsNotExist(err) {
-				t.Errorf("unexpected brev invocation: %q, err = %v", args, err)
+			if _, err := os.Stat(argsPath); !os.IsNotExist(err) {
+				t.Fatalf("ambiguous runner deleted: %v", err)
 			}
 		})
 	}
@@ -157,7 +154,10 @@ func TestPruneStaleRowsBootTimeout(t *testing.T) {
 		}
 	}
 	for id, age := range map[int64]time.Duration{1: 25 * time.Minute, 2: 57 * time.Minute} {
-		if err := st.beginProvision(ctx, id, 28*time.Minute); err != nil {
+		if err := st.beginProvision(ctx, id, 28*time.Minute, time.Now().Add(defaultMaxLifetime)); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.markTerminal(ctx, id); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := st.db.Exec(`UPDATE instances SET started = ? WHERE job_id = ?`, time.Now().Add(-age).Unix(), id); err != nil {
@@ -175,7 +175,7 @@ func TestPruneStaleRowsBootTimeout(t *testing.T) {
 	}
 }
 
-func TestProvisionReportsExpiredContext(t *testing.T) {
+func TestProcessShutdownDoesNotCancelGitHubRun(t *testing.T) {
 	var cancelled bool
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/cancel") {
@@ -196,21 +196,19 @@ func TestProvisionReportsExpiredContext(t *testing.T) {
 	s := &server{gh: gh, store: newTestStore(t), brev: brev, instanceType: "g5.xlarge"}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	s.provision(ctx, &github.WorkflowJobEvent{
-		Repo:        &github.Repository{FullName: github.Ptr("acme/widgets")},
-		WorkflowJob: &github.WorkflowJob{ID: github.Ptr(int64(42)), RunID: github.Ptr(int64(7))},
-	})
-	if !cancelled {
-		t.Error("expired provisioning context prevented run cancellation")
+	s.provision(ctx, pending{repo: "acme/widgets", jobID: int64(42)})
+	if cancelled {
+		t.Error("process shutdown cancelled a GitHub run")
 	}
 }
 
-func TestStartRunnerSnapshotsFreshBootTimeout(t *testing.T) {
+func TestStartRunnerSnapshotsBootBudgetAndLifetime(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
 	brev, argsPath := timeoutTestBrev(t, "", 0)
 	var jobID int64
 	var wantBudget time.Duration
+	const lifetime = 3 * time.Hour
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/repos/acme/widgets/actions/runners/generate-jitconfig" {
 			t.Errorf("unexpected request: %s", r.URL.Path)
@@ -222,11 +220,15 @@ func TestStartRunnerSnapshotsFreshBootTimeout(t *testing.T) {
 		if err != nil || !known || inst.budget != wantBudget || time.Since(inst.started) > 5*time.Second {
 			t.Errorf("launch snapshot: %+v known=%v err=%v, want budget %s and a fresh start time", inst, known, err, wantBudget)
 		}
+		remaining := time.Until(time.UnixMilli(inst.expiresAtMS))
+		if remaining > lifetime || remaining < lifetime-5*time.Second {
+			t.Errorf("deadline has %s left, want %s", remaining, lifetime)
+		}
 		args, err := os.ReadFile(argsPath)
 		if err != nil || string(args) != "search\n--json\n" {
 			t.Errorf("expected search before JIT: args=%q err=%v", args, err)
 		}
-		fmt.Fprint(w, `{"encoded_jit_config":"dGVzdA=="}`)
+		fmt.Fprintf(w, `{"encoded_jit_config":"dGVzdA==","runner":{"id":%d,"name":%q}}`, jobID+100, instanceName(jobID))
 	}))
 	defer ts.Close()
 	gh := github.NewClient(nil)
@@ -235,7 +237,7 @@ func TestStartRunnerSnapshotsFreshBootTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	gh.BaseURL = base
-	s := &server{gh: gh, store: st, brev: brev, instanceType: "g5.xlarge,g5.2xlarge"}
+	s := &server{gh: gh, store: st, brev: brev, instanceType: "g5.xlarge,g5.2xlarge", maxLifetime: lifetime}
 
 	for i, bootSeconds := range []int{420, 600} {
 		jobID = int64(i + 1)
@@ -251,10 +253,7 @@ func TestStartRunnerSnapshotsFreshBootTimeout(t *testing.T) {
 		if _, err := st.db.Exec(`UPDATE instances SET started = ? WHERE job_id = ?`, time.Now().Add(-time.Hour).Unix(), jobID); err != nil {
 			t.Fatal(err)
 		}
-		ev := &github.WorkflowJobEvent{
-			Repo:        &github.Repository{FullName: github.Ptr("acme/widgets")},
-			WorkflowJob: &github.WorkflowJob{ID: github.Ptr(jobID)},
-		}
+		ev := pending{repo: "acme/widgets", jobID: jobID}
 		if err := s.startRunner(ctx, ev); err != nil {
 			t.Fatal(err)
 		}
@@ -282,10 +281,7 @@ func TestStartRunnerDoesNotLaunchWithoutSnapshot(t *testing.T) {
 			}
 			brev, argsPath := timeoutTestBrev(t, `[{"type":"g5.xlarge","boot_time_seconds":420}]`, 0)
 			s := &server{store: st, brev: brev, instanceType: "g5.xlarge"}
-			ev := &github.WorkflowJobEvent{
-				Repo:        &github.Repository{FullName: github.Ptr("acme/widgets")},
-				WorkflowJob: &github.WorkflowJob{ID: github.Ptr(int64(42))},
-			}
+			ev := pending{repo: "acme/widgets", jobID: int64(42)}
 			if err := s.startRunner(context.Background(), ev); err == nil || !strings.Contains(err.Error(), "record provisioning budget") {
 				t.Fatalf("error = %v, want snapshot failure", err)
 			}

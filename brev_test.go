@@ -28,6 +28,8 @@ func TestBrevInstances(t *testing.T) {
 		},
 		{name: "empty list", output: `{"workspaces":[]}`},
 		{name: "malformed JSON", output: `{"workspaces":`, wantErr: true},
+		{name: "omitted inventory", output: `{}`, wantErr: true},
+		{name: "null inventory", output: `{"workspaces":null}`, wantErr: true},
 		{name: "wrong shape", output: `{"workspaces":"unexpected"}`, wantErr: true},
 		{name: "table output", output: "brev-job-42 RUNNING COMPLETED READY", wantErr: true},
 		{name: "CLI failure", output: `{"workspaces":[]}`, exitCode: 1, wantErr: true},
